@@ -26,7 +26,7 @@ embedding, self-serve role management, and automated embed reliability.
 │   └── wrangler.example.toml
 └── userscript/
     └── x-tweet-archiver.user.js  # Browser userscript for on-demand tweet archiving
-
+```
 ## Features
 
 ### 1. Reply-to-Relay Archiving (`!relay` / `@Bot relay`)
