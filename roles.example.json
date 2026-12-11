@@ -1,0 +1,31 @@
+{
+  "games": {
+    "title": "🎮 Games",
+    "placeholder": "Choose what games you're interested in...",
+    "roles": [
+      ["Game A", "100000000000000001"],
+      ["Game B", "100000000000000002"],
+      ["Game C", "100000000000000003"]
+    ]
+  },
+  "topics": {
+    "title": "🎨 Topics & Media",
+    "placeholder": "Choose your interests...",
+    "roles": [
+      ["3D & CGI", "100000000000000010", "🧊"],
+      ["Animation & Video", "100000000000000011", "🎬"],
+      ["Architecture", "100000000000000012", "🏛️"],
+      ["Photography", "100000000000000013", "📷"],
+      ["Pixel Art", "100000000000000014", "👾"]
+    ]
+  },
+  "music": {
+    "title": "🎵 Music",
+    "placeholder": "Choose your favorite genres...",
+    "roles": [
+      ["Electronic", "100000000000000020"],
+      ["R&B", "100000000000000021"],
+      ["Rock", "100000000000000022"]
+    ]
+  }
+}

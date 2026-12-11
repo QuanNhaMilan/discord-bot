@@ -1,0 +1,10 @@
+name = "discord-media-relay-worker"
+main = "index.js"
+compatibility_date = "2025-01-01"
+
+[[kv_namespaces]]
+binding = "IMAGES"
+id = "YOUR_KV_NAMESPACE_ID_HERE"
+
+# Set secrets via Wrangler CLI (never commit them):
+#   npx wrangler secret put API_TOKEN

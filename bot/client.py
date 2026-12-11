@@ -1,0 +1,645 @@
+import asyncio
+import os
+import re
+
+import aiohttp
+import discord
+from discord import Message, app_commands
+
+from .config import (
+    BLUR_ROLE_ID,
+    PRUNE_ROLE_ID,
+    SOCIAL_LINK_RE,
+    TWEET_FIXER_URL_RE,
+    TWEET_URL_RE,
+)
+from .emoji_tags import get_emoji_tag_members, handle_emoji_tags
+from .media_services import MediaServicesMixin
+from .roles_ui import MainRoleMenuView
+from .suppression import SuppressionMixin, SuppressionToken
+from .tweet_archive import TweetArchiveMixin
+from .utils import (
+    _is_link_spoilered,
+    all_social_links_spoilered,
+    build_batch_reply_chunks,
+    extract_gallery_post_id,
+    extract_link_matches,
+    extract_links,
+    extract_tweet_id,
+    fix_social_links,
+    format_masked_link,
+    is_keto,
+)
+
+
+class MyClient(SuppressionMixin, TweetArchiveMixin, MediaServicesMixin, discord.Client):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.action_lock = asyncio.Lock()
+        self.http_session: aiohttp.ClientSession | None = None
+        self._tnktok_edit_locks: dict[int, asyncio.Lock] = {}
+        self._tnktok_watch_ids: set[int] = set()
+        self._tweet_edit_locks: dict[int, asyncio.Lock] = {}
+        self._tweet_watch_ids: set[int] = set()
+        self._external_dead_tweet_watch: dict[int, dict] = {}
+        self._keto_claimed_originals: set[int] = set()
+        self._media_cache: dict[str, tuple[str, float]] = {}
+        self._suppression_tokens: dict[int, SuppressionToken] = {}
+
+        self.tree = app_commands.CommandTree(self)
+        self._register_app_commands()
+
+    def _register_app_commands(self):
+        @self.tree.command(
+            name="prune",
+            description="Prune a Twitter/X link from KV storage immediately.",
+        )
+        @app_commands.describe(link="The Twitter/X link (or /t/<id> archive link) to prune")
+        @app_commands.guild_only()
+        @app_commands.checks.has_role(PRUNE_ROLE_ID)
+        async def prune_command(interaction: discord.Interaction, link: str):
+            cleaned = link.strip("<> \t\n")
+            tweet_id = extract_tweet_id(cleaned)
+            if not tweet_id:
+                m = re.search(r'/t/(\d+)(?:[/?#]|$)', cleaned)
+                if m:
+                    tweet_id = m.group(1)
+
+            if not tweet_id:
+                await interaction.response.send_message(
+                    "❌ Please provide a valid Twitter/X link (e.g. `https://x.com/user/status/123456`).",
+                    ephemeral=True,
+                )
+                return
+
+            await interaction.response.defer(ephemeral=True)
+            _, result_msg = await self.prune_archived_tweet(tweet_id)
+            await interaction.followup.send(result_msg, ephemeral=True)
+
+        @prune_command.error
+        async def prune_command_error(
+            interaction: discord.Interaction, error: app_commands.AppCommandError
+        ):
+            if isinstance(error, app_commands.MissingRole):
+                msg = "❌ You don't have the required role to use `/prune`."
+            elif isinstance(error, app_commands.NoPrivateMessage):
+                msg = "❌ This command can only be used inside a server."
+            else:
+                msg = f"❌ An error occurred: {error}"
+
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+
+    async def setup_hook(self):
+        connector = aiohttp.TCPConnector(limit=30, ttl_dns_cache=300)
+        self.http_session = aiohttp.ClientSession(
+            connector=connector,
+            timeout=aiohttp.ClientTimeout(total=20),
+        )
+        # Keeps !roles buttons working across bot restarts
+        self.add_view(MainRoleMenuView())
+        try:
+            synced = await self.tree.sync()
+            print(f"Synced {len(synced)} slash command(s).")
+        except discord.HTTPException as e:
+            print(f"Failed to sync slash commands: {e}")
+
+    async def close(self):
+        if self.http_session and not self.http_session.closed:
+            await self.http_session.close()
+        await super().close()
+
+    async def on_ready(self):
+        print(f'Logged in as {self.user} (ID: {self.user.id})')  # type: ignore
+        print('------')
+
+    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
+        """
+        Handles MESSAGE_UPDATE events even with max_messages=None (disabled message cache):
+        1) Immediately re-suppresses embeds on any tracked SuppressionToken.
+        2) Immediately swaps dead Twitter embeds on Keto replies / user fixer links (incl. Components V2).
+        3) Immediately swaps blocked tnktok & dead Twitter embeds on bot replies.
+        """
+        msg_id = payload.message_id
+        data = payload.data
+        raw_embeds = data.get("embeds")
+        raw_comps = data.get("components")
+
+        # 1) Suppression token recovery
+        token = self._suppression_tokens.get(msg_id)
+        if token is not None:
+            raw_flags = data.get("flags")
+            flag_suppressed = bool(raw_flags & 4) if isinstance(raw_flags, int) else None
+            embeds_count = len(raw_embeds) if isinstance(raw_embeds, list) else 0
+
+            if embeds_count > 0 or flag_suppressed is False:
+                await self._handle_raw_suppress_event(token, embeds_count, flag_suppressed)
+            return
+
+        if not raw_embeds and not raw_comps:
+            return
+
+        # 2) External dead tweet watch (Keto reply or user single fixer link)
+        ext_info = self._external_dead_tweet_watch.get(msg_id)
+        if ext_info is not None:
+            await self._handle_external_dead_tweet_raw(msg_id, data, ext_info)
+            return
+
+        # 3) Bot tnktok restricted & dead-tweet embed checks
+        if raw_embeds and (msg_id in self._tnktok_watch_ids or msg_id in self._tweet_watch_ids):
+            try:
+                ch = self._get_messageable(payload.channel_id)
+                fresh_msg = await ch.fetch_message(msg_id)
+                if msg_id in self._tnktok_watch_ids:
+                    await self._check_msg_embeds_for_tnktok(fresh_msg)
+                if msg_id in self._tweet_watch_ids:
+                    await self._replace_dead_tweets_in_bot_msg(fresh_msg)
+            except (discord.NotFound, discord.HTTPException):
+                pass
+
+    # ------------------------------------------
+    # LINK & COMMAND HANDLERS
+    # ------------------------------------------
+    async def handle_relay_command(self, message: Message, is_test: bool = False):
+        if not message.reference or not message.reference.message_id:
+            await message.reply(
+                "You must use this command as a reply to the message you want to relay.",
+                silent=is_test,
+            )
+            return
+
+        try:
+            replied_message = await message.channel.fetch_message(message.reference.message_id)
+        except discord.NotFound:
+            await message.reply("Could not find the original replied message.", silent=is_test)
+            return
+
+        target_thread_id_str = os.getenv('TARGET_THREAD_ID')
+        if not target_thread_id_str:
+            await message.reply("Target Thread ID is not configured in the bot's `.env` file.", silent=is_test)
+            return
+
+        try:
+            target_thread = self.get_channel(int(target_thread_id_str))
+            if not target_thread:
+                target_thread = await self.fetch_channel(int(target_thread_id_str))
+        except Exception as e:
+            await message.reply(f"Could not find the target thread. Error: {e}", silent=is_test)
+            return
+
+        if not isinstance(target_thread, (discord.TextChannel, discord.Thread, discord.VoiceChannel)):
+            await message.reply(
+                "The target channel is not a text channel or thread that I can send messages to.",
+                silent=is_test,
+            )
+            return
+
+        content = replied_message.content
+        attachments = replied_message.attachments
+
+        if not content and not attachments:
+            await message.reply("The replied message has no text or attachments to relay.", silent=is_test)
+            return
+
+        guild_limit = getattr(target_thread.guild, "filesize_limit", 10 * 1024 * 1024)
+        max_total_bytes = max(guild_limit - 256 * 1024, 1024 * 1024)
+
+        direct_atts: list[discord.Attachment] = []
+        kv_atts: list[discord.Attachment] = []
+        running_bytes = 0
+
+        for att in attachments:
+            if len(direct_atts) < 10 and att.size <= guild_limit and (running_bytes + att.size) <= max_total_bytes:
+                direct_atts.append(att)
+                running_bytes += att.size
+            else:
+                kv_atts.append(att)
+
+        async def _prepare_direct_files() -> list[discord.File]:
+            if not direct_atts:
+                return []
+            results = await asyncio.gather(
+                *(att.to_file(spoiler=att.is_spoiler()) for att in direct_atts),
+                return_exceptions=True,
+            )
+            files: list[discord.File] = []
+            for att, res in zip(direct_atts, results):
+                if isinstance(res, discord.File):
+                    files.append(res)
+                else:
+                    kv_atts.append(att)
+            return files
+
+        async def _upload_kv_attachments(atts: list[discord.Attachment]) -> list[str]:
+            if not atts:
+                return []
+            uploaded = await asyncio.gather(
+                *(self.upload_attachment_to_worker(att) for att in atts)
+            )
+            lines: list[str] = []
+            for att, kv_url in zip(atts, uploaded):
+                if kv_url:
+                    link_txt = f"📎 [{att.filename}]({kv_url})"
+                    lines.append(f"||{link_txt}||" if att.is_spoiler() else link_txt)
+                else:
+                    lines.append(f"*(+ attachment `{att.filename}` — click jump link above to view)*")
+            return lines
+
+        async def _collect_extra_mentions() -> list[str]:
+            seen_ids: set[int] = set()
+            extra: list[str] = []
+
+            def _in_text(uid: int) -> bool:
+                return f"<@{uid}>" in content or f"<@!{uid}>" in content
+
+            for user in replied_message.mentions:
+                if user.bot:
+                    continue
+                if user.id not in seen_ids and not _in_text(user.id):
+                    seen_ids.add(user.id)
+                    extra.append(user.mention)
+
+            async with self.action_lock:
+                tag_members = await get_emoji_tag_members(replied_message)
+            for member in tag_members:
+                if member.id not in seen_ids and not _in_text(member.id):
+                    seen_ids.add(member.id)
+                    extra.append(member.mention)
+
+            return extra
+
+        async with message.channel.typing():
+            discord_files, extra_mentions = await asyncio.gather(
+                _prepare_direct_files(),
+                _collect_extra_mentions(),
+            )
+            kv_lines = await _upload_kv_attachments(kv_atts)
+
+        jump_link = f"➡️ **[Jump to original message]({replied_message.jump_url})**"
+        header = f"**Relayed from {replied_message.author.display_name}:**\n{jump_link}"
+
+        body_parts: list[str] = []
+        if content:
+            body_parts.append(content)
+        if kv_lines:
+            body_parts.extend(kv_lines)
+
+        base_text = f"{header}\n\n" + "\n".join(body_parts) if body_parts else header
+        chunks = build_batch_reply_chunks([base_text], extra_mentions)
+
+        allowed_mentions = discord.AllowedMentions(everyone=False, users=True, roles=True)
+
+        try:
+            for i, chunk in enumerate(chunks):
+                await target_thread.send(
+                    content=chunk,
+                    files=discord_files if i == 0 and discord_files else discord.utils.MISSING,
+                    allowed_mentions=allowed_mentions,
+                    silent=True,
+                )
+            await message.add_reaction("✅")
+        except discord.HTTPException as e:
+            if e.status == 413 and direct_atts:
+                fallback_lines = await _upload_kv_attachments(direct_atts + kv_atts)
+                fallback_parts = ([content] if content else []) + fallback_lines
+                fallback_text = f"{header}\n\n" + "\n".join(fallback_parts) if fallback_parts else header
+                for chunk in build_batch_reply_chunks([fallback_text], extra_mentions):
+                    await target_thread.send(
+                        content=chunk,
+                        allowed_mentions=allowed_mentions,
+                        silent=True,
+                    )
+                await message.add_reaction("✅")
+            else:
+                await message.reply(f"An error occurred while relaying: {e}", silent=is_test)
+        except discord.Forbidden:
+            await message.reply(
+                "I do not have permission to send messages in that target thread.",
+                silent=is_test,
+            )
+        except Exception as e:
+            await message.reply(f"An error occurred while relaying: {e}", silent=is_test)
+
+    async def handle_batch_pick_reply(self, message: Message, is_test: bool = False):
+        """Handles replies like '!1 check this out!' by directly replying with the picked link."""
+        if not message.reference or not message.reference.message_id:
+            return
+
+        pick_match = re.search(r'(?:^|\s)!([1-9]\d*)\b', message.content)
+        if not pick_match:
+            return
+
+        index = int(pick_match.group(1))
+
+        try:
+            replied_msg = await message.channel.fetch_message(message.reference.message_id)
+        except (discord.NotFound, discord.HTTPException):
+            return
+
+        link_matches = extract_link_matches(replied_msg.content)
+        if not link_matches:
+            return
+
+        if index > len(link_matches):
+            await message.reply(
+                f"❌ Only **{len(link_matches)}** link(s) found in that message.",
+                delete_after=5,
+                mention_author=False,
+                silent=is_test,
+            )
+            return
+
+        picked_url, picked_match = link_matches[index - 1]
+        fixed_link = await self.fix_any_link(picked_url)
+        is_blurred = (
+            bool(BLUR_ROLE_ID) and any(r.id == BLUR_ROLE_ID for r in replied_msg.role_mentions)
+        ) or _is_link_spoilered(replied_msg.content, picked_match)
+        display_link = format_masked_link(index, fixed_link, spoiler=is_blurred)
+
+        sent_msg = await message.reply(
+            content=f"-# {display_link}",
+            allowed_mentions=discord.AllowedMentions.none(),
+            mention_author=False,
+            silent=is_test,
+        )
+        self._schedule_tnktok_check(sent_msg)
+        self._schedule_dead_tweet_check(sent_msg, is_test=is_test)
+
+    async def handle_batch_links_message(self, message: Message, is_test: bool = False):
+        """
+        Suppresses embeds on messages with 2+ links (via logged SuppressionToken),
+        reposts all fixed links in order as compact [1] [2] [3] on one line,
+        and fuses !t pings on a subscript line below.
+        """
+        link_matches = extract_link_matches(message.content)
+        if len(link_matches) < 2:
+            return
+
+        has_blur_role = bool(BLUR_ROLE_ID) and any(
+            r.id == BLUR_ROLE_ID for r in message.role_mentions
+        )
+        has_gallery = any(extract_gallery_post_id(url) for url, _ in link_matches)
+
+        async def _get_pings():
+            async with self.action_lock:
+                return await get_emoji_tag_members(message, include_author=is_test)
+
+        async def _fix_all():
+            if has_gallery:
+                return await asyncio.gather(*(self.fix_any_link(url) for url, _ in link_matches))
+            return [fix_social_links(url) for url, _ in link_matches]
+
+        if has_gallery:
+            async with message.channel.typing():
+                fixed_urls, members_to_ping = await asyncio.gather(_fix_all(), _get_pings())
+        else:
+            fixed_urls, members_to_ping = await asyncio.gather(_fix_all(), _get_pings())
+
+        link_items: list[str] = []
+        for idx, (fixed_url, (_, url_match)) in enumerate(zip(fixed_urls, link_matches), start=1):
+            should_blur = has_blur_role or _is_link_spoilered(message.content, url_match)
+            link_items.append(format_masked_link(idx, fixed_url, spoiler=should_blur))
+
+        mentions = [m.mention for m in members_to_ping]
+        chunks = build_batch_reply_chunks(link_items, mentions, sep=" ", line_prefix="-# ")
+
+        allowed = (
+            discord.AllowedMentions.none()
+            if is_test
+            else discord.AllowedMentions(users=True, roles=False, everyone=False)
+        )
+        first_reply_id: int | None = None
+        for chunk in chunks:
+            sent_msg = await message.reply(
+                content=chunk,
+                allowed_mentions=allowed,
+                mention_author=False,
+                silent=is_test,
+            )
+            if first_reply_id is None:
+                first_reply_id = sent_msg.id
+            self._schedule_tnktok_check(sent_msg)
+            self._schedule_dead_tweet_check(sent_msg, is_test=is_test)
+
+        self._issue_suppression_token(message, source="relay", reply_id=first_reply_id)
+
+    async def handle_single_gallery_message(self, message: Message, is_test: bool = False):
+        """
+        Uploads a single-link Safebooru post to Cloudflare KV via the Worker,
+        replies with the fixed link as [[1]](url) (+ !t pings), and pairs it
+        with a SuppressionToken.
+        """
+        link_matches = extract_link_matches(message.content)
+        if len(link_matches) != 1:
+            return
+
+        url, url_match = link_matches[0]
+        post_id = extract_gallery_post_id(url)
+        if not post_id:
+            return
+
+        async def _get_pings():
+            async with self.action_lock:
+                return await get_emoji_tag_members(message, include_author=is_test)
+
+        async with message.channel.typing():
+            fixed_url, members_to_ping = await asyncio.gather(
+                self.fix_gallery_link(url),
+                _get_pings(),
+            )
+
+        if fixed_url == url:
+            await message.reply(
+                f"❌ Could not create embed card for gallery post `#{post_id}`.",
+                delete_after=8,
+                mention_author=False,
+                silent=is_test,
+            )
+            return
+
+        has_blur_role = bool(BLUR_ROLE_ID) and any(
+            r.id == BLUR_ROLE_ID for r in message.role_mentions
+        )
+        should_blur = has_blur_role or _is_link_spoilered(message.content, url_match)
+        display_url = format_masked_link(1, fixed_url, spoiler=should_blur)
+
+        mentions = [m.mention for m in members_to_ping]
+        chunks = build_batch_reply_chunks([display_url], mentions, line_prefix="-# ")
+
+        allowed = (
+            discord.AllowedMentions.none()
+            if is_test
+            else discord.AllowedMentions(users=True, roles=False, everyone=False)
+        )
+        first_reply_id: int | None = None
+        for chunk in chunks:
+            sent_msg = await message.reply(
+                content=chunk,
+                allowed_mentions=allowed,
+                mention_author=False,
+                silent=is_test,
+            )
+            if first_reply_id is None:
+                first_reply_id = sent_msg.id
+
+        self._issue_suppression_token(message, source="relay", reply_id=first_reply_id)
+
+    async def on_message(self, message: Message):
+        if message.author == self.user or message.guild is None:
+            return
+
+        # ==========================================
+        # 0. HANDLE COMPANION EMBED BOT (KETO) REPLIES
+        # ==========================================
+        if is_keto(message):
+            if message.reference and message.reference.message_id:
+                try:
+                    ref = await message.channel.fetch_message(message.reference.message_id)
+                except (discord.NotFound, discord.HTTPException) as e:
+                    print(f"Keto reply: could not fetch referenced message: {e}")
+                    return
+
+                if BLUR_ROLE_ID and any(r.id == BLUR_ROLE_ID for r in ref.role_mentions):
+                    if all_social_links_spoilered(ref.content):
+                        return
+                    try:
+                        await message.delete()
+                        print("Deleted Keto's reply to a blurred message.")
+                    except discord.Forbidden:
+                        print("Missing 'Manage Messages' to delete Keto's reply.")
+                    except discord.HTTPException as e:
+                        print(f"Failed to delete Keto's reply: {e}")
+                    return
+
+                has_unhide_cmd = bool(re.search(r'(?:^|\s)!u(?:\s|$)', ref.content, re.IGNORECASE))
+                link_count = len(extract_links(ref.content))
+
+                if has_unhide_cmd or link_count >= 2:
+                    try:
+                        await message.delete()
+                        reason = "!u" if has_unhide_cmd else f"{link_count} links"
+                        print(f"Deleted Keto's reply due to {reason}.")
+                    except discord.Forbidden:
+                        print("Missing 'Manage Messages' to delete Keto's reply.")
+                    except discord.HTTPException as e:
+                        print(f"Failed to delete Keto's reply: {e}")
+
+                    if link_count >= 2 and not has_unhide_cmd:
+                        self._issue_suppression_token(ref, source="relay")
+                    return
+
+                is_ref_test = bool(re.match(r'^\s*!test(?:\s|$)', ref.content, re.IGNORECASE))
+                self._keto_claimed_originals.add(ref.id)
+                self._issue_suppression_token(ref, source="keto", reply_id=message.id)
+                self._schedule_external_dead_tweet_watch(
+                    watched_msg=message,
+                    original_msg=ref,
+                    is_keto_reply=True,
+                    is_test=is_ref_test,
+                )
+            return
+
+        if message.author.bot:
+            return
+
+        is_test = bool(re.match(r'^\s*!test(?:\s|$)', message.content, re.IGNORECASE))
+        effective_content = (
+            re.sub(r'^\s*!test\s*', '', message.content, count=1, flags=re.IGNORECASE)
+            if is_test
+            else message.content
+        )
+        content_lower = effective_content.lower()
+
+        # ==========================================
+        # 1. COMMANDS (!roles, !relay)
+        # ==========================================
+        if content_lower.startswith("!roles"):
+            embed = discord.Embed(
+                title="Select Your Roles",
+                description="Click the buttons below to choose your roles!",
+                color=discord.Color.blue()
+            )
+            await message.channel.send(embed=embed, view=MainRoleMenuView(), silent=is_test)
+            return
+
+        is_command = "relay" in content_lower and (
+            self.user.mentioned_in(message) or content_lower.startswith("!relay")  # type: ignore
+        )
+
+        if is_command:
+            await self.handle_relay_command(message, is_test=is_test)
+            return
+
+        # ==========================================
+        # 2. BATCH PICK (!1, !2, ...)
+        # ==========================================
+        await self.handle_batch_pick_reply(message, is_test=is_test)
+
+        # ==========================================
+        # 3. BATCH LINKS (2+ links) + FUSED !t PINGS
+        # ==========================================
+        links = extract_links(message.content)
+        has_unhide_cmd = bool(re.search(r'(?:^|\s)!u(?:\s|$)', message.content, re.IGNORECASE))
+
+        if len(links) >= 2 and not has_unhide_cmd:
+            await self.handle_batch_links_message(message, is_test=is_test)
+            return
+
+        # ==========================================
+        # 4. SINGLE-LINK GALLERY POST HANDLING
+        # ==========================================
+        if len(links) == 1 and not has_unhide_cmd and extract_gallery_post_id(links[0]):
+            await self.handle_single_gallery_message(message, is_test=is_test)
+            return
+
+        # ==========================================
+        # 5. SINGLE-LINK BLUR/SPOILER ROLE HANDLING
+        # ==========================================
+        has_blur_role = bool(BLUR_ROLE_ID) and any(
+            role.id == BLUR_ROLE_ID for role in message.role_mentions
+        )
+        has_social_link = bool(SOCIAL_LINK_RE.search(message.content))
+        links_all_spoilered = all_social_links_spoilered(message.content)
+
+        if has_social_link and has_blur_role and not links_all_spoilered:
+            fixed_content = fix_social_links(effective_content)
+            role = message.guild.get_role(BLUR_ROLE_ID)
+            role_name = role.name if role else "Spoiler Content"
+
+            repost_text = (
+                f"⚠️ **{message.author.display_name} triggered `{role_name}`:**\n"
+                f"||{fixed_content}||"
+            )
+            sent_msg = await message.channel.send(
+                repost_text,
+                allowed_mentions=discord.AllowedMentions.none(),
+                silent=is_test,
+            )
+            self._schedule_tnktok_check(sent_msg)
+            self._schedule_dead_tweet_check(sent_msg, is_test=is_test)
+            self._issue_suppression_token(message, source="relay", reply_id=sent_msg.id)
+            return
+
+        # ==========================================
+        # 6. SINGLE TWEET LINK WATCH (fixer links, !u, or raw x.com fallback)
+        # ==========================================
+        if len(links) == 1:
+            if (not has_unhide_cmd and TWEET_FIXER_URL_RE.search(links[0])) or (
+                has_unhide_cmd and TWEET_URL_RE.search(links[0])
+            ):
+                self._schedule_external_dead_tweet_watch(
+                    watched_msg=message,
+                    original_msg=message,
+                    is_keto_reply=False,
+                    is_test=is_test,
+                )
+            elif not has_unhide_cmd and TWEET_URL_RE.search(links[0]):
+                self._schedule_unhandled_tweet_watch(message, is_test=is_test)
+
+        # ==========================================
+        # 7. STANDALONE !t EMOJI TAGS (0 or 1 link)
+        # ==========================================
+        async with self.action_lock:
+            await handle_emoji_tags(message, is_test=is_test)

@@ -1,0 +1,8 @@
+.env
+roles.json
+wrangler.toml
+.dev.vars
+__pycache__/
+*.py[cod]
+.venv/
+venv/
