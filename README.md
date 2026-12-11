@@ -8,7 +8,7 @@ embedding, self-serve role management, and automated embed reliability.
 ## Project Structure
 
 ```text
-.
+your-project/
 ├── main.py                  # Entrypoint, dotenv loading, 429 rate-limit backoff loop
 ├── requirements.txt
 ├── bot/
