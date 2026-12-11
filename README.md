@@ -112,4 +112,3 @@ python main.py
 ```
 
 `main.py` automatically handles Discord HTTP `429` login rate limits with exponential backoff (30s up to 5 minutes).
-```
